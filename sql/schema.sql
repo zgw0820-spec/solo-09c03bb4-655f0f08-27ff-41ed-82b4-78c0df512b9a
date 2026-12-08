@@ -33,6 +33,27 @@ CREATE UNLOGGED TABLE IF NOT EXISTS cache_meta (
     rebuilt_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- 确认批：查告警组那一刻的待处理告警快照。
+-- 普通表（写 WAL）：数据库异常重启后批号仍然有效，
+-- 且始终只对应查组时看到的那些告警 id（alert_ids 为显式快照，非 id 区间）。
+CREATE TABLE IF NOT EXISTS ack_batches (
+    id               UUID PRIMARY KEY,
+    room_id          TEXT NOT NULL,
+    source           TEXT NOT NULL,
+    severity         TEXT NOT NULL,
+    message          TEXT NOT NULL,
+    alert_ids        BIGINT[] NOT NULL,          -- 查组快照：组内全部待处理告警 id
+    alert_count      INT  NOT NULL,              -- = cardinality(alert_ids)，冗余便于展示
+    last_reported_at TIMESTAMPTZ NOT NULL,       -- 组内最新报送时间
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    acked_at         TIMESTAMPTZ,                -- 最近一次按批确认时间
+    acked_by         TEXT,                       -- 最近一次确认人
+    acked_total      INT  NOT NULL DEFAULT 0     -- 累计确认条数（重试不重复计数）
+);
+
+CREATE INDEX IF NOT EXISTS idx_ack_batches_room
+    ON ack_batches (room_id, created_at DESC);
+
 -- 写入侧同步：报送即入缓存，确认即出缓存。
 -- 与重建流程配合（ON CONFLICT DO NOTHING + 重建末尾清理），
 -- 保证重建期间的新报送不丢、已确认不重现。

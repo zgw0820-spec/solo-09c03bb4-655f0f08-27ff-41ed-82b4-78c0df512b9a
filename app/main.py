@@ -1,13 +1,14 @@
-"""值班台告警 API：报送、确认、按机房查待处理、缓存重建。"""
+"""值班台告警 API：报送、确认、按机房查待处理、告警组/按批确认、缓存重建。"""
 from __future__ import annotations
 
 import logging
 from typing import Literal
+from uuid import UUID
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from . import cache
+from . import batches, cache
 from .db import get_pool, init_schema
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -75,6 +76,24 @@ def ack_alert(alert_id: int, body: AckIn) -> dict:
 def list_pending(room_id: str) -> dict:
     """待处理告警。source=cache 表示来自 UNLOGGED 缓存，table 表示回原表。"""
     return cache.query_pending(room_id)
+
+
+@app.get("/rooms/{room_id}/groups")
+def list_groups(room_id: str) -> dict:
+    """按机房查告警组：同 source/severity/message 的待处理告警归一组。
+
+    每组返回条数、最新报送时间与确认批号；批号绑定查组时刻的告警快照。
+    """
+    return batches.create_groups(room_id)
+
+
+@app.post("/batches/{batch_id}/ack")
+def ack_batch(batch_id: UUID, body: AckIn) -> dict:
+    """凭批号确认整组告警：跳过已逐条确认的；单事务，失败不部分生效。"""
+    result = batches.ack_batch(batch_id, body.operator)
+    if result is None:
+        raise HTTPException(status_code=404, detail="batch not found")
+    return result
 
 
 @app.post("/rooms/{room_id}/rebuild")

@@ -20,6 +20,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -271,6 +272,14 @@ def main() -> int:
             check(f"第{round_no + 1}轮后所有机房缓存=原表且命中缓存", ok, "; ".join(detail))
 
         print("[5] 数据库异常退出（SIGKILL）后恢复")
+        # 崩溃前准备一个确认批：R-CRASH 两条同特征告警 -> 查组拿批号
+        http("POST", "/alerts", {"room_id": "R-CRASH", "source": "ups",
+                                 "severity": "critical", "message": "市电中断"}, 201)
+        http("POST", "/alerts", {"room_id": "R-CRASH", "source": "ups",
+                                 "severity": "critical", "message": "市电中断"}, 201)
+        g5 = http("GET", "/rooms/R-CRASH/groups")
+        check("崩溃前查组生成批号", g5["count"] == 1 and g5["groups"][0]["count"] == 2, str(g5))
+        crash_batch = g5["groups"][0]["batch_id"]
         api.terminate()
         api.wait(timeout=20)
         pg_pid = pg.pid
@@ -285,10 +294,12 @@ def main() -> int:
             meta_n = conn.execute("SELECT count(*) FROM cache_meta").fetchone()[0]
             table_n = conn.execute("SELECT count(*) FROM alerts").fetchone()[0]
             pending_n = conn.execute("SELECT count(*) FROM alerts WHERE status='pending'").fetchone()[0]
+            batch_n = conn.execute("SELECT count(*) FROM ack_batches").fetchone()[0]
         check("崩溃后 UNLOGGED 缓存被清空", cache_n == 0, f"cache rows={cache_n}")
         check("崩溃后 UNLOGGED 元数据被清空", meta_n == 0, f"meta rows={meta_n}")
         check("已提交告警在普通表中完好", table_n > 0 and pending_n > 0,
               f"table={table_n} pending={pending_n}")
+        check("确认批在普通表中完好", batch_n > 0, f"batches={batch_n}")
         api = start_api()
         hit = http("GET", "/rooms/R-A/pending")
         check("恢复后首次查询回原表且拿到已提交待处理告警",
@@ -305,10 +316,88 @@ def main() -> int:
         rec = http("GET", "/rooms/R-RECOVERED/pending")
         check("恢复后报送/查询链路正常", rec["count"] >= 1)
 
+        # 崩溃恢复后：崩溃前拿到的批号仍有效，且只对应查组时看到的告警
+        http("POST", "/alerts", {"room_id": "R-CRASH", "source": "ups",
+                                 "severity": "critical", "message": "市电中断"}, 201)
+        ba5 = http("POST", f"/batches/{crash_batch}/ack", {"operator": "recovery"}, 200)
+        check("崩溃后按原批号确认成功", ba5["acked"] == 2 and ba5["snapshot_count"] == 2, str(ba5))
+        left5 = http("GET", "/rooms/R-CRASH/pending")
+        check("崩溃后新报送的同特征告警仍待处理",
+              left5["count"] == 1 and left5["alerts"][0]["source"] == "ups", str(left5))
+
         print("[6] 查询回包来源标记")
         sample = http("GET", "/rooms/R-A/pending")
         check("回包带 source 字段且取值合法", sample["source"] in ("cache", "table"))
         check("回包带 rebuilding 标记", sample["rebuilding"] in (True, False))
+
+        print("[7] 按机房查告警组与按批确认")
+        # 准备：3 条同特征 + 1 条不同特征
+        ids_same = []
+        for _ in range(3):
+            r = http("POST", "/alerts", {"room_id": "R-B", "source": "temp-01",
+                                         "severity": "critical", "message": "温度过高"}, 201)
+            ids_same.append(r["data"]["id"])
+        r_diff = http("POST", "/alerts", {"room_id": "R-B", "source": "net-02",
+                                          "severity": "warning", "message": "链路抖动"}, 201)
+        http("GET", "/rooms/R-B/pending")  # 触发建缓存
+        time.sleep(1.0)
+        q2 = http("GET", "/rooms/R-B/pending")
+        check("R-B 缓存就绪", q2["source"] == "cache" and q2["count"] == 4, str(q2))
+
+        g = http("GET", "/rooms/R-B/groups")
+        check("查组返回 2 个组", g["room_id"] == "R-B" and g["count"] == 2, str(g))
+        grp = next((x for x in g["groups"] if x["source"] == "temp-01"), None)
+        check("同特征归为一组且条数=3", grp is not None and grp["count"] == 3, str(g))
+        check("组带最新报送时间与确认批号",
+              bool(grp and grp.get("last_reported_at") and grp.get("batch_id")))
+        batch_id = grp["batch_id"]
+
+        # 查组之后：逐条确认 1 条 + 新报送 1 条同特征
+        http("POST", f"/alerts/{ids_same[1]}/ack", {"operator": "li"}, 200)
+        r_new = http("POST", "/alerts", {"room_id": "R-B", "source": "temp-01",
+                                         "severity": "critical", "message": "温度过高"}, 201)
+
+        # 按批确认：确认快照内仍待处理的 2 条，跳过已逐条确认的 1 条
+        ba = http("POST", f"/batches/{batch_id}/ack", {"operator": "zhang"}, 200)
+        check("按批确认只确认快照内待处理告警", ba["acked"] == 2 and ba["snapshot_count"] == 3, str(ba))
+        check("已逐条确认的被跳过", ba["skipped_already_acked"] == 1, str(ba))
+        left = http("GET", "/rooms/R-B/pending")
+        left_ids = sorted(a["alert_id"] for a in left["alerts"])
+        check("查组后新报送与不同特征告警仍待处理",
+              left_ids == sorted([r_new["data"]["id"], r_diff["data"]["id"]]), str(left))
+        check("按批确认后缓存与原表一致", db_cache_rows("R-B") == db_count("R-B") == 2)
+
+        # 重试同一批号：幂等，不重复确认
+        ba2 = http("POST", f"/batches/{batch_id}/ack", {"operator": "zhang"}, 200)
+        check("重试按批确认幂等", ba2["acked"] == 0 and ba2["skipped_already_acked"] == 3, str(ba2))
+        check("未知批号 404", http("POST", f"/batches/{uuid.uuid4()}/ack", {}, 404) is not None)
+
+        print("[8] 查组快照边界：只含查组时已提交的告警")
+        r_a = http("POST", "/alerts", {"room_id": "R-LATE", "source": "s",
+                                       "severity": "info", "message": "m"}, 201)
+        tx = psycopg.connect(DSN)
+        try:
+            # 事务内插入但不提交：先从序列拿到告警号
+            late_id = tx.execute(
+                "INSERT INTO alerts (room_id, source, severity, message)"
+                " VALUES ('R-LATE','s','info','m') RETURNING id"
+            ).fetchone()[0]
+            # 再通过 API 报送一条（拿到更大的告警号并先提交）
+            r_b = http("POST", "/alerts", {"room_id": "R-LATE", "source": "s",
+                                           "severity": "info", "message": "m"}, 201)
+            check("未提交事务更早拿到告警号", late_id < r_b["data"]["id"],
+                  f"late={late_id} api={r_b['data']['id']}")
+            g8 = http("GET", "/rooms/R-LATE/groups")
+            check("未提交告警不进组", g8["count"] == 1 and g8["groups"][0]["count"] == 2, str(g8))
+            tx.commit()
+            # 提交后按批确认：只应确认查组时看到的 2 条
+            ba8 = http("POST", f"/batches/{g8['groups'][0]['batch_id']}/ack", {}, 200)
+            check("按批确认不含查组后才提交的告警", ba8["acked"] == 2, str(ba8))
+            left8 = http("GET", "/rooms/R-LATE/pending")
+            check("更早拿号但后提交的告警仍待处理",
+                  left8["count"] == 1 and left8["alerts"][0]["alert_id"] == late_id, str(left8))
+        finally:
+            tx.close()
 
         print(f"\n结果：{PASS} 通过，{FAIL} 失败")
         return 1 if FAIL else 0
