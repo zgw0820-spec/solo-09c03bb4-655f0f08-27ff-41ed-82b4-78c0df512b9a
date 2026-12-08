@@ -1,0 +1,17 @@
+INFO:     Started server process [1147]
+INFO:     Waiting for application startup.
+2026-12-08 06:54:20,292 INFO alerts.api schema ready
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+INFO:     127.0.0.1:51252 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51260 - "GET /rooms/R-A/pending HTTP/1.1" 200 OK
+2026-12-08 06:54:20,348 INFO alerts.cache room R-A cache rebuilt
+INFO:     127.0.0.1:51264 - "GET /rooms/R-A/pending HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51276 - "POST /alerts HTTP/1.1" 201 Created
+INFO:     127.0.0.1:51278 - "GET /rooms/R-RECOVERED/pending HTTP/1.1" 200 OK
+INFO:     127.0.0.1:51292 - "GET /rooms/R-A/pending HTTP/1.1" 200 OK
+2026-12-08 06:54:21,868 INFO alerts.cache room R-RECOVERED cache rebuilt
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+INFO:     Finished server process [1147]
